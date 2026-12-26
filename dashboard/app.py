@@ -928,7 +928,8 @@ with st.sidebar:
             "👥 Customer Analytics",
             "🚚 Order & Delivery Analytics",
             "🛍️ Product & Seller Analytics",
-            "💳 Payment & Review Analytics"
+            "💳 Payment & Review Analytics",
+            "💡 Business Insights & Recommendations"
         ],
         key="navigation"
     )
@@ -946,7 +947,7 @@ with st.sidebar:
     global_date_range = st.date_input(
         "Select date range",
         key="global_date_range",
-        help="This date selection is shared by all five analytics modules."
+        help="This date selection is shared by the five existing analytics modules. Business Insights uses independent year filters."
     )
 
 # Normalize the shared widget value once for use by every page.
@@ -1092,7 +1093,10 @@ if page == "🏠 Home":
          "🛍️ Product & Seller Analytics"),
         ("💳", "Payment & Reviews",
          "Explore payment preferences, installment usage, review scores, and feedback by payment method.",
-         "💳 Payment & Review Analytics")
+         "💳 Payment & Review Analytics"),
+        ("💡", "Business Insights & Recommendations",
+         "Compare years, assess sales risks and seller performance, and identify actionable business opportunities.",
+         "💡 Business Insights & Recommendations")
     ]
 
     card_columns = st.columns(3)
@@ -2888,3 +2892,576 @@ if page == "💳 Payment & Review Analytics":
             "An order is counted as EMI when payment_installments is greater than 1. "
             "Payment distribution counts distinct orders for each payment method."
         )
+
+# ====================================================
+# BUSINESS INSIGHTS & RECOMMENDATIONS (new, independent page)
+# ====================================================
+
+@st.cache_data(ttl=300, show_spinner=False, max_entries=1)
+def bi_load_data():
+    """Read only the fields needed for annual analysis; no schema changes.
+
+    Load separately at their native grain to avoid item x payment x review
+    multiplication. The Olist dataset is small enough to cache these projections.
+    """
+    queries = {
+        "orders": """
+            SELECT order_id, customer_id, order_purchase_timestamp AS purchase_date,
+                   order_status, delivery_status
+            FROM olist_orders_dataset
+            WHERE order_purchase_timestamp IS NOT NULL AND order_id IS NOT NULL
+        """,
+        "items": """
+            SELECT order_id, order_item_id, product_id, seller_id,
+                   price, freight_value, total_amount
+            FROM olist_order_items_dataset
+            WHERE order_id IS NOT NULL
+        """,
+        "customers": """
+            SELECT customer_id, customer_unique_id FROM olist_customers_dataset
+            WHERE customer_id IS NOT NULL
+        """,
+        "products": """
+            SELECT product_id, product_category_name FROM olist_products_dataset
+            WHERE product_id IS NOT NULL
+        """,
+        "translations": """
+            SELECT product_category_name, product_category_name_english
+            FROM product_category_name_translation
+            WHERE product_category_name IS NOT NULL
+        """,
+        "reviews": """
+            SELECT order_id, AVG(review_score) AS review_score
+            FROM olist_order_reviews_dataset
+            WHERE order_id IS NOT NULL AND review_score BETWEEN 1 AND 5
+            GROUP BY order_id
+        """,
+    }
+    with engine.connect() as conn:
+        frames = {k: pd.read_sql(text(sql), conn) for k, sql in queries.items()}
+    return bi_prepare_data(frames)
+
+
+def bi_prepare_data(frames):
+    """Keep one record per order and item; preserve unmatched products."""
+    orders = frames["orders"].copy()
+    orders["purchase_date"] = pd.to_datetime(orders["purchase_date"], errors="coerce")
+    orders = orders.dropna(subset=["order_id", "purchase_date"]).drop_duplicates("order_id")
+    for field in ("order_status", "delivery_status"):
+        orders[field] = orders[field].fillna("").astype(str).str.strip().str.lower().str.replace("_", " ", regex=False)
+    customers = frames["customers"].dropna(subset=["customer_id", "customer_unique_id"]).drop_duplicates("customer_id")
+    orders = orders.merge(customers, on="customer_id", how="left", validate="many_to_one")
+    reviews = frames["reviews"].drop_duplicates("order_id")
+    orders = orders.merge(reviews, on="order_id", how="left", validate="one_to_one")
+    orders["review_score"] = pd.to_numeric(orders["review_score"], errors="coerce")
+    orders["review_score"] = orders["review_score"].where(orders["review_score"].between(1, 5))
+    orders["delivered"] = orders.order_status.eq("delivered")
+    orders["canceled"] = orders.order_status.isin(["canceled", "cancelled"])
+    orders["delivery_known"] = orders.delivered & orders.delivery_status.isin(["early", "on time", "late"])
+    orders["late"] = orders.delivery_known & orders.delivery_status.eq("late")
+
+    items = frames["items"].copy()
+    # Only deduplicate item keys that are present. Null item IDs are not assumed identical.
+    keyed = items.order_item_id.notna()
+    items = pd.concat([items.loc[keyed].drop_duplicates(["order_id", "order_item_id"]),
+                       items.loc[~keyed]], ignore_index=True)
+    items = items[items.order_id.isin(orders.order_id)].copy()
+    for col in ["price", "freight_value", "total_amount"]:
+        items[col] = pd.to_numeric(items[col], errors="coerce")
+    items["gross_value"] = items.total_amount.combine_first(items.price + items.freight_value)
+
+    products = frames["products"].dropna(subset=["product_id"]).drop_duplicates("product_id")
+    translations = frames["translations"].dropna(subset=["product_category_name"]).drop_duplicates("product_category_name")
+    products = products.merge(translations, on="product_category_name", how="left", validate="many_to_one")
+    products["category"] = products.product_category_name_english.fillna(products.product_category_name).fillna("Unknown")
+    items = items.merge(products[["product_id", "category"]], on="product_id", how="left", validate="many_to_one")
+    items["category"] = items.category.fillna("Unknown")
+
+    totals = items.groupby("order_id").gross_value.sum(min_count=1).rename("gross_value")
+    orders = orders.merge(totals, left_on="order_id", right_index=True, how="left", validate="one_to_one")
+    # Treat missing seller IDs as unknown attribution, not a single seller.
+    seller_counts = items.groupby("order_id").seller_id.agg(
+        seller_count="nunique", seller_missing=lambda x: x.isna().any()
+    )
+    orders = orders.merge(seller_counts, left_on="order_id", right_index=True, how="left", validate="one_to_one")
+    orders["single_seller"] = orders.seller_count.eq(1) & orders.seller_missing.eq(False)
+    first = (orders.loc[orders.delivered & orders.customer_unique_id.notna()]
+             .groupby("customer_unique_id").purchase_date.min().rename("first_delivered"))
+    orders = orders.merge(first, left_on="customer_unique_id", right_index=True, how="left", validate="many_to_one")
+    return orders, items
+
+
+def bi_periods(coverage, year, comparison, matched):
+    """Align month/day boundaries across the two observed date ranges."""
+    from calendar import monthrange
+    def boundary(y, month_day):
+        month, day = month_day
+        return date(int(y), month, min(day, monthrange(int(y), month)[1]))
+    a = coverage[year]
+    if comparison is None:
+        return a, None
+    b = coverage[comparison]
+    if not matched:
+        return a, b
+    start_md = max((a[0].month, a[0].day), (b[0].month, b[0].day))
+    end_md = min((a[1].month, a[1].day), (b[1].month, b[1].day))
+    # Use Feb 28 for both periods when only one year has Feb 29.
+    if start_md == (2, 29) or end_md == (2, 29):
+        if any(monthrange(int(y), 2)[1] == 28 for y in (year, comparison)):
+            if start_md == (2, 29):
+                start_md = (2, 28)
+            if end_md == (2, 29):
+                end_md = (2, 28)
+    aa = (max(a[0], boundary(year, start_md)), min(a[1], boundary(year, end_md)))
+    bb = (max(b[0], boundary(comparison, start_md)), min(b[1], boundary(comparison, end_md)))
+    if start_md > end_md or aa[0] > aa[1] or bb[0] > bb[1]:
+        return None, None
+    if [(d.month, d.day) for d in aa] != [(d.month, d.day) for d in bb]:
+        return None, None
+    return aa, bb
+
+
+def bi_slice(orders, items, bounds):
+    start, end = bounds
+    mask = (orders.purchase_date >= pd.Timestamp(start)) & (orders.purchase_date < pd.Timestamp(end) + pd.Timedelta(days=1))
+    selected = orders.loc[mask].copy()
+    return selected, items[items.order_id.isin(selected.order_id)].copy()
+
+
+def bi_rate(numerator, denominator):
+    return 100.0 * numerator / denominator if denominator else float("nan")
+
+
+def bi_change(current, prior):
+    return 100.0 * (current - prior) / prior if pd.notna(prior) and prior > 0 and pd.notna(current) else float("nan")
+
+
+def bi_metrics(orders, bounds):
+    delivered = orders[orders.delivered]
+    canceled = orders[orders.canceled]
+    valid_delivery = orders[orders.delivery_known]
+    reviewed = delivered[delivered.review_score.notna()]
+    identified = delivered.dropna(subset=["customer_unique_id"])
+    customer_counts = identified.groupby("customer_unique_id").order_id.nunique()
+    known_value = delivered.gross_value.notna().sum()
+    return {
+        "orders": len(orders),
+        "delivered": len(delivered),
+        "revenue": delivered.gross_value.sum(),
+        "known_value": int(known_value),
+        "aov": delivered.gross_value.mean(),
+        "canceled": len(canceled),
+        "cancel_rate": bi_rate(len(canceled), len(orders)),
+        "cancel_value": canceled.gross_value.sum(),
+        "cancel_known": int(canceled.gross_value.notna().sum()),
+        "late": int(orders.late.sum()),
+        "delivery_known": len(valid_delivery),
+        "late_rate": bi_rate(int(orders.late.sum()), len(valid_delivery)),
+        "late_value": orders.loc[orders.late, "gross_value"].sum(),
+        "late_known": int(orders.loc[orders.late, "gross_value"].notna().sum()),
+        "review": reviewed.review_score.mean(),
+        "reviewed": len(reviewed),
+        "positive_pct": bi_rate(int(reviewed.review_score.ge(4).sum()), len(reviewed)),
+        "negative_pct": bi_rate(int(reviewed.review_score.le(2).sum()), len(reviewed)),
+        "customers": len(customer_counts),
+        "repeat": int(customer_counts.ge(2).sum()),
+        "repeat_pct": bi_rate(int(customer_counts.ge(2).sum()), len(customer_counts)),
+        "returning": identified.loc[identified.first_delivered.lt(pd.Timestamp(bounds[0])), "customer_unique_id"].nunique(),
+    }
+
+
+def bi_sellers(orders, items, minimum):
+    # Sales are attributed at item level; service outcomes at single-seller order level.
+    delivered_ids = orders.loc[orders.delivered, "order_id"]
+    all_links = items.dropna(subset=["seller_id"])[["seller_id", "order_id"]].drop_duplicates()
+    linked = all_links.merge(orders[["order_id", "single_seller", "delivered", "canceled",
+                                    "delivery_known", "late", "review_score"]], on="order_id", validate="many_to_one")
+    single = linked[linked.single_seller].copy()
+    single["rated"] = single.review_score.where(single.delivered)
+    service = single.groupby("seller_id").agg(
+        service_orders=("order_id", "size"), known_delivery=("delivery_known", "sum"),
+        late_orders=("late", "sum"), canceled_orders=("canceled", "sum"),
+        reviewed_orders=("rated", "count"), average_review=("rated", "mean")
+    )
+    sellers = all_links.groupby("seller_id").order_id.nunique().rename("linked_orders").to_frame()
+    sales = items[items.order_id.isin(delivered_ids)].dropna(subset=["seller_id"])
+    sales = sales.groupby("seller_id").agg(delivered_orders=("order_id", "nunique"), revenue=("gross_value", "sum"))
+    sellers = sellers.join(sales).join(service)
+    count_fields = ["delivered_orders", "service_orders", "known_delivery", "late_orders", "canceled_orders", "reviewed_orders"]
+    sellers[count_fields] = sellers[count_fields].fillna(0).astype(int)
+    sellers["revenue"] = sellers.revenue.fillna(0)
+    sellers["late_pct"] = 100 * sellers.late_orders / sellers.known_delivery.where(sellers.known_delivery.gt(0))
+    sellers["cancel_pct"] = 100 * sellers.canceled_orders / sellers.service_orders.where(sellers.service_orders.gt(0))
+    cutoff = sellers.loc[sellers.revenue.gt(0), "revenue"].quantile(.75)
+    review_risk = sellers.reviewed_orders.ge(minimum) & sellers.average_review.lt(3.5)
+    late_risk = sellers.known_delivery.ge(minimum) & sellers.late_pct.gt(15)
+    cancel_risk = sellers.service_orders.ge(minimum) & sellers.cancel_pct.gt(5)
+    risk = review_risk | late_risk | cancel_risk
+    enough = sellers.reviewed_orders.ge(minimum) & sellers.known_delivery.ge(minimum) & sellers.service_orders.ge(minimum)
+    good = enough & sellers.average_review.ge(4.5) & sellers.late_pct.le(5) & sellers.cancel_pct.le(1)
+    sellers["action"] = "Monitor / improve"
+    sellers.loc[~enough, "action"] = "Insufficient evidence"
+    sellers.loc[good, "action"] = "Recognize"
+    sellers.loc[risk, "action"] = "Investigate"
+    sellers.loc[risk & sellers.revenue.ge(cutoff) & sellers.revenue.gt(0), "action"] = "Priority review"
+    sellers["reason"] = ""
+    for mask, reason in [(review_risk, "Low review score; "), (late_risk, "High late-delivery rate; "), (cancel_risk, "High cancellation rate; ")]:
+        sellers.loc[mask, "reason"] += reason
+    sellers.loc[good, "reason"] = "High reviews and strong service"
+    sellers.loc[sellers.action.eq("Insufficient evidence"), "reason"] = "Below minimum sample in one or more measures"
+    sellers.loc[sellers.action.eq("Monitor / improve"), "reason"] = "No threshold breached; recognition criteria not all met"
+    return sellers.reset_index().sort_values("revenue", ascending=False)
+
+
+def bi_sales_groups(orders, items, fields):
+    data = items[items.order_id.isin(orders.loc[orders.delivered, "order_id"])]
+    data = data.dropna(subset=fields)
+    return data.groupby(fields).agg(
+        item_rows=("order_id", "size"), orders=("order_id", "nunique"),
+        revenue=("gross_value", "sum")
+    ).reset_index()
+
+
+def bi_compare_groups(current, previous, fields):
+    if previous is None:
+        return current.sort_values("revenue", ascending=False)
+    result = current.merge(previous[fields + ["revenue"]].rename(columns={"revenue": "prior_revenue"}),
+                           on=fields, how="outer")
+    for f in ["revenue", "prior_revenue", "orders", "item_rows"]:
+        result[f] = result[f].fillna(0)
+    result["growth_pct"] = 100 * (result.revenue - result.prior_revenue) / result.prior_revenue.where(result.prior_revenue.gt(0))
+    result["revenue_change"] = result.revenue - result.prior_revenue
+    return result.sort_values("revenue", ascending=False)
+
+
+def bi_money(value):
+    return f"R$ {value:,.2f}" if pd.notna(value) else "N/A"
+
+
+def bi_percent(value):
+    return f"{value:.1f}%" if pd.notna(value) else "N/A"
+
+
+def bi_delta(value):
+    return f"{value:+.1f}%" if pd.notna(value) else None
+
+
+def bi_monthly(orders, label):
+    d = orders[orders.delivered].copy()
+    d["month"] = d.purchase_date.dt.month
+    d = d.groupby("month").gross_value.sum().reset_index()
+    d["year"] = str(label)
+    return d
+
+
+def bi_recommendations(current, previous, sellers, categories, comparable):
+    recommendations = []
+    if previous is not None and comparable:
+        growth = bi_change(current["revenue"], previous["revenue"])
+        if pd.notna(growth):
+            action = "Protect successful categories and confirm that service capacity can support demand." if growth >= 0 else "Investigate categories with falling sales, then review assortment, availability and pricing."
+            recommendations.append(("Revenue performance", f"Delivered gross sales changed {growth:+.1f}% against the comparable period. {action}"))
+        for metric, label, advice in [
+            ("cancel_rate", "Cancellation rate", "Review order availability, payment confirmation and cancellation reasons."),
+            ("late_rate", "Late-delivery rate", "Review carrier handoff, promised dates and logistics routes."),
+            ("repeat_pct", "Repeat purchase rate", "Consider customer retention campaigns and review repeat-purchase patterns."),
+        ]:
+            a, b = current[metric], previous[metric]
+            if pd.notna(a) and pd.notna(b):
+                change = a - b
+                adverse = change > 0 if metric != "repeat_pct" else change < 0
+                if adverse:
+                    recommendations.append((label, f"Changed {change:+.1f} percentage points. {advice}"))
+    if current["canceled"]:
+        recommendations.append(("Recover sales opportunities", f"{current['canceled']:,} canceled orders; {bi_money(current['cancel_value'])} in recorded item value across {current['cancel_known']:,} of them. Investigate the causes; this is not a confirmed accounting loss."))
+    if current["late"]:
+        recommendations.append(("Improve delivery reliability", f"{current['late']:,} late delivered orders ({bi_percent(current['late_rate'])} of known delivery outcomes). Prioritize carriers, regions and seller handoff diagnosis; late sales are not automatically lost revenue."))
+    for status, heading, advice in [
+        ("Priority review", "High-value seller risk", "Start with these sellers; investigate evidence with logistics and customer support before any formal warning."),
+        ("Investigate", "Seller service improvement", "Review individual order records and agree improvement plans where responsibility is established."),
+        ("Recognize", "Seller appreciation", "Consider appreciation, retention or visibility for these sellers with strong observed service."),
+    ]:
+        n = int(sellers.action.eq(status).sum())
+        if n:
+            recommendations.append((heading, f"{n:,} seller(s) meet the proposed {status.lower()} rule. {advice}"))
+    if current["reviewed"] and pd.notna(current["negative_pct"]):
+        recommendations.append(("Customer satisfaction", f"{bi_percent(current['negative_pct'])} of reviewed delivered orders have average scores of 2 or below. Examine feedback and service issues; review data may not represent all customers."))
+    if current["customers"]:
+        recommendations.append(("Customer retention", f"{current['repeat']:,} identified customers bought in at least two delivered orders within the period ({bi_percent(current['repeat_pct'])}). Test retention and cross-sell offers where appropriate."))
+    ranked = categories[categories.category.ne("Unknown")]
+    if not ranked.empty and current["revenue"] > 0:
+        top = ranked.iloc[0]
+        if top.revenue > 0:
+            recommendations.append(("Category strategy", f"{top.category} leads known categories at {bi_money(top.revenue)} in gross sales. Review margin, demand and service quality before increasing investment."))
+    return recommendations
+
+
+def render_business_insights():
+    st.title("💡 Business Insights & Recommendations")
+    st.caption("Year-wise decision support • Sales, operational risk, seller performance and customer loyalty")
+    st.info("This page uses independent year filters. The shared sidebar date range still controls your existing analytics modules.")
+    try:
+        with st.spinner("Loading annual business data..."):
+            orders, items = bi_load_data()
+    except Exception:
+        st.error("Business insight data could not be loaded. Check the existing MySQL connection and table/column names, then try again.")
+        return
+    if orders.empty:
+        st.warning("No dated orders were found in MySQL.")
+        return
+    ranges = orders.groupby(orders.purchase_date.dt.year).purchase_date.agg(["min", "max"])
+    coverage = {int(y): (r["min"].date(), r["max"].date()) for y, r in ranges.iterrows()}
+    years = sorted(coverage, reverse=True)
+    col1, col2, col3 = st.columns(3)
+    year = col1.selectbox("Analysis year", years, key="bi_year")
+    other_years = [y for y in years if y != year]
+    compare = col2.selectbox("Comparison year", other_years + [None],
+                             format_func=lambda x: str(x) if x is not None else "No comparison",
+                             key=f"bi_compare_{year}")
+    mode = col3.selectbox("Comparison period", ["Equivalent observed dates", "Full observed year"],
+                          key="bi_compare_mode")
+    matched = mode == "Equivalent observed dates"
+    bounds, prior_bounds = bi_periods(coverage, year, compare, matched)
+    if bounds is None:
+        st.warning("The selected years have no matching calendar-date window. Choose another year or Full observed year.")
+        return
+    st.caption(f"{year}: {bounds[0]:%d %b %Y} – {bounds[1]:%d %b %Y}" +
+               (f"  |  {compare}: {prior_bounds[0]:%d %b %Y} – {prior_bounds[1]:%d %b %Y}" if prior_bounds else ""))
+    if prior_bounds and not matched:
+        st.warning("Full observed years may have unequal coverage. Differences are descriptive, not a like-for-like growth comparison.")
+    st.caption("Coverage is based on first and last recorded purchase dates; it does not guarantee that every day is complete.")
+
+    current_orders, current_items = bi_slice(orders, items, bounds)
+    prior_orders, prior_items = bi_slice(orders, items, prior_bounds) if prior_bounds else (None, None)
+    m = bi_metrics(current_orders, bounds)
+    p = bi_metrics(prior_orders, prior_bounds) if prior_bounds else None
+    comparable = bool(p is not None and matched)
+    if current_orders.empty:
+        st.warning("No orders in the selected period.")
+        return
+    delta = lambda field: bi_delta(bi_change(m[field], p[field])) if p is not None else None
+    pp_delta = lambda field: f"{m[field]-p[field]:+.1f} pp" if p is not None and pd.notna(m[field]) and pd.notna(p[field]) else None
+    st.subheader("Business performance")
+    a, b, c, d = st.columns(4)
+    a.metric("Delivered gross sales", bi_money(m["revenue"]), delta("revenue"))
+    b.metric("Total orders", f"{m['orders']:,}", delta("orders"))
+    c.metric("Cancellation rate", bi_percent(m["cancel_rate"]), pp_delta("cancel_rate"), delta_color="inverse")
+    d.metric("Late delivery rate", bi_percent(m["late_rate"]), pp_delta("late_rate"), delta_color="inverse")
+    a, b, c, d = st.columns(4)
+    a.metric("Delivered orders", f"{m['delivered']:,}", delta("delivered"))
+    b.metric("Average delivered order value", bi_money(m["aov"]), delta("aov"))
+    c.metric("Potential canceled sales value", bi_money(m["cancel_value"]) if m["cancel_known"] or not m["canceled"] else "N/A")
+    d.metric("Repeat customer rate", bi_percent(m["repeat_pct"]), pp_delta("repeat_pct"))
+    st.caption("Gross sales = recorded item price + freight charged on delivered orders (not Olist net revenue). "
+               f"Value available for {m['known_value']:,}/{m['delivered']:,} delivered orders and "
+               f"{m['cancel_known']:,}/{m['canceled']:,} canceled orders. "
+               "Late rate uses delivered orders with known delivery status; repeat rate uses identified delivered customers. "
+               "Deltas compare the selected date windows.")
+    monthly = bi_monthly(current_orders, year)
+    if p is not None:
+        monthly = pd.concat([monthly, bi_monthly(prior_orders, compare)], ignore_index=True)
+    if not monthly.empty:
+        month_labels = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        monthly["Month"] = monthly.month.map(dict(enumerate(month_labels, 1)))
+        fig = px.line(monthly, x="Month", y="gross_value", color="year", markers=True,
+                      category_orders={"Month": month_labels},
+                      labels={"gross_value": "Delivered gross sales (R$)", "year": "Year"},
+                      title="Monthly delivered sales comparison")
+        st.plotly_chart(fig, use_container_width=True, key="bi_monthly_chart")
+    else:
+        st.info("No delivered sales for the selected period.")
+
+    minimum = st.selectbox("Minimum orders for seller service assessment", [10, 20, 30, 50, 100], index=2,
+                           key="bi_min_sample", help="Applied separately to each service metric, not to sales.")
+    sellers = bi_sellers(current_orders, current_items, minimum)
+    if p is not None:
+        prior_sellers = bi_sellers(prior_orders, prior_items, minimum)
+        sellers = sellers.merge(prior_sellers[["seller_id", "revenue"]].rename(columns={"revenue": "prior_revenue"}),
+                                on="seller_id", how="left")
+        sellers["prior_revenue"] = sellers.prior_revenue.fillna(0)
+        sellers["growth_pct"] = 100 * (sellers.revenue - sellers.prior_revenue) / sellers.prior_revenue.where(sellers.prior_revenue.gt(0))
+    categories = bi_compare_groups(bi_sales_groups(current_orders, current_items, ["category"]),
+                                   bi_sales_groups(prior_orders, prior_items, ["category"]) if p is not None else None,
+                                   ["category"])
+
+    st.subheader("Recommended business actions")
+    recs = bi_recommendations(m, p, sellers, categories, comparable)
+    if recs:
+        for heading, message in recs:
+            st.markdown(f"**{heading}** — {message}")
+    else:
+        st.info("Not enough evidence for a specific recommendation for this period.")
+    st.caption("Recommendations are transparent, rule-based decision support, not predictions or automatic disciplinary decisions.")
+    financial_tab, seller_tab, product_tab, customer_tab = st.tabs(
+        ["Sales & profit scenario", "Seller action plan", "Product & category strategy", "Customer satisfaction & loyalty"]
+    )
+    with financial_tab:
+        st.subheader("Sales opportunity and operational risk")
+        a, b, c = st.columns(3)
+        a.metric("Recorded canceled sales value", bi_money(m["cancel_value"]) if m["cancel_known"] or not m["canceled"] else "N/A")
+        b.metric("Gross sales on late orders", bi_money(m["late_value"]) if m["late_known"] or not m["late"] else "N/A")
+        c.metric("Average delivered order value", bi_money(m["aov"]))
+        st.caption("Missing canceled item values are excluded. Many canceled orders may have no item records. "
+                   "Late-order sales were delivered; they represent service risk, not lost sales. Do not add these values as accounting losses.")
+        if p is not None:
+            comparison_df = pd.DataFrame({
+                "Metric": ["Delivered gross sales (R$)", "Recorded canceled sales value (R$)", "Late-order sales (R$)", "Cancellation rate (%)", "Late rate (%)"],
+                str(year): [m["revenue"], m["cancel_value"] if m["cancel_known"] or not m["canceled"] else None, m["late_value"] if m["late_known"] or not m["late"] else None, m["cancel_rate"], m["late_rate"]],
+                str(compare): [p["revenue"], p["cancel_value"] if p["cancel_known"] or not p["canceled"] else None, p["late_value"] if p["late_known"] or not p["late"] else None, p["cancel_rate"], p["late_rate"]]
+            })
+            st.dataframe(comparison_df.round(2), hide_index=True, use_container_width=True)
+        st.divider()
+        st.subheader("Estimated profit / loss scenario")
+        st.warning("Illustrative what-if model only. Olist does not provide actual product costs, seller margins, platform commission, expenses, taxes or refund costs. This is not actual profit or a forecast.")
+        c1, c2, c3 = st.columns(3)
+        product_cost = c1.number_input("Assumed product cost (% of gross sales)", 0.0, 150.0, 70.0, 1.0, key="bi_cogs")
+        fulfillment_cost = c2.number_input("Assumed logistics / fulfillment (%)", 0.0, 150.0, 10.0, 1.0, key="bi_logistics")
+        other_cost = c3.number_input("Assumed other expenses (%)", 0.0, 150.0, 10.0, 1.0, key="bi_other")
+        cost_rate = product_cost + fulfillment_cost + other_cost
+        scenario_years = [(year, m)] + ([(compare, p)] if p is not None else [])
+        scenarios = pd.DataFrame([
+            {"Year": str(y), "Gross sales": x["revenue"], "Assumed total costs": x["revenue"] * cost_rate / 100,
+             "Estimated result": x["revenue"] * (1 - cost_rate / 100)}
+            for y, x in scenario_years
+        ])
+        a, b, c = st.columns(3)
+        a.metric("Assumed total costs", bi_money(scenarios.iloc[0]["Assumed total costs"]))
+        b.metric("Estimated scenario profit / loss", bi_money(scenarios.iloc[0]["Estimated result"]))
+        c.metric("Estimated scenario margin", bi_percent(100 - cost_rate) if m["revenue"] > 0 else "N/A")
+        st.dataframe(scenarios.round(2), use_container_width=True, hide_index=True)
+        chart = scenarios.melt(id_vars="Year", var_name="Measure", value_name="Amount (R$)")
+        st.plotly_chart(px.bar(chart, x="Year", y="Amount (R$)", color="Measure", barmode="group",
+                              title="Gross sales, assumed costs and estimated result"), use_container_width=True, key="bi_scenario_chart")
+        st.caption("Formula: gross sales − assumed costs. The same cost percentages apply to both years. Change the assumptions to demonstrate break-even or a loss; avoid double-counting expenses.")
+
+    with seller_tab:
+        st.subheader("Seller recognition and improvement plan")
+        st.caption("Seller sales use their own delivered item value. Service uses only linked single-seller orders; orders without seller links cannot be attributed. Delivery and reviews can reflect carriers, product quality and marketplace operations, not just sellers.")
+        with st.expander("How seller recommendations are classified"):
+            st.markdown(f"""
+- **Recognize:** at least {minimum} eligible observations for each metric, average review ≥ 4.5/5, late rate ≤ 5%, cancellation rate ≤ 1%.
+- **Investigate:** average review below 3.5, late rate above 15%, or cancellation rate above 5%, with at least {minimum} observations for the breached metric.
+- **Priority review:** investigation criteria plus gross sales in the top revenue quartile of positive-sales sellers.
+- **Insufficient evidence:** no supported risk rule and not enough observations for all recognition metrics.
+- **Monitor / improve:** sufficient observations but neither recognition nor investigation criteria met.
+
+These editable sample sizes and illustrative thresholds are project rules, not Olist policies. Investigate causes before deciding whether feedback or formal action is justified.
+""")
+        if sellers.empty:
+            st.info("No seller-linked orders in this period.")
+        else:
+            counts = sellers.action.value_counts()
+            a, b, c, d = st.columns(4)
+            a.metric("Recognize", int(counts.get("Recognize", 0)))
+            b.metric("Investigate", int(counts.get("Investigate", 0)))
+            c.metric("Priority review", int(counts.get("Priority review", 0)))
+            d.metric("Insufficient evidence", int(counts.get("Insufficient evidence", 0)))
+            status = ["Recognize", "Monitor / improve", "Investigate", "Priority review", "Insufficient evidence"]
+            dist = counts.reindex(status, fill_value=0).rename("Sellers").rename_axis("Action").reset_index()
+            st.plotly_chart(px.bar(dist, x="Action", y="Sellers", color="Action", title="Seller action categories",
+                                  color_discrete_map={"Recognize": "#15803d", "Monitor / improve": "#0284c7",
+                                                      "Investigate": "#d97706", "Priority review": "#b91c1c",
+                                                      "Insufficient evidence": "#94a3b8"}), use_container_width=True, key="bi_seller_actions")
+            s1, s2 = st.columns(2)
+            chosen_status = s1.multiselect("Recommendation filter", status, key="bi_seller_status")
+            chosen_id = s2.selectbox("Find a seller ID", ["All sellers"] + sellers.seller_id.astype(str).tolist(), key="bi_seller_id")
+            view = sellers.copy()
+            if chosen_status:
+                view = view[view.action.isin(chosen_status)]
+            if chosen_id != "All sellers":
+                view = view[view.seller_id.astype(str).eq(chosen_id)]
+            st.dataframe(view.round(2), use_container_width=True, hide_index=True, height=420)
+            st.download_button("Download seller action plan (CSV)", view.to_csv(index=False).encode("utf-8-sig"),
+                               "seller_action_plan.csv", "text/csv", key="bi_seller_csv")
+            st.caption("Rates: late orders / known single-seller delivered outcomes; cancellations / linked single-seller orders. Reviews: order-level average of valid scores on delivered single-seller orders. Growth is blank without positive prior sales.")
+
+    with product_tab:
+        st.subheader("Category opportunities")
+        st.caption("Based on delivered gross item sales and distinct associated orders. A multi-category order can count in multiple categories. Low sales do not establish a loss or poor profitability.")
+        top_categories = categories[categories.revenue.gt(0)].head(10)
+        if not top_categories.empty:
+            st.plotly_chart(px.bar(top_categories.sort_values("revenue"), x="revenue", y="category", orientation="h",
+                                  labels={"revenue": "Gross sales (R$)", "category": "Category"},
+                                  title="Top 10 categories by delivered gross sales"), use_container_width=True, key="bi_top_categories")
+        if p is not None:
+            observed = categories[categories.prior_revenue.gt(0)]
+            if comparable and not observed.empty:
+                declines = observed[observed.revenue_change.lt(0)].nsmallest(10, "revenue_change")
+                if not declines.empty:
+                    st.plotly_chart(px.bar(declines.sort_values("revenue_change", ascending=False), x="revenue_change", y="category",
+                                          orientation="h", labels={"revenue_change": "Sales change (R$)", "category": "Category"},
+                                          title="Largest category sales declines (investigate)", color_discrete_sequence=["#c2410c"]),
+                                    use_container_width=True, key="bi_category_declines")
+        st.dataframe(categories.round(2), hide_index=True, use_container_width=True, height=300)
+        st.subheader("Product performance")
+        products = bi_compare_groups(bi_sales_groups(current_orders, current_items, ["product_id", "category"]),
+                                     bi_sales_groups(prior_orders, prior_items, ["product_id", "category"]) if p is not None else None,
+                                     ["product_id", "category"])
+        chosen_category = st.selectbox("Product category", ["All categories"] + sorted(products.category.unique().tolist()), key="bi_product_category")
+        if chosen_category != "All categories":
+            products = products[products.category.eq(chosen_category)]
+        chosen_product = st.selectbox("Find a product ID", ["All products"] + products.product_id.astype(str).unique().tolist(), key=f"bi_product_{chosen_category}")
+        if chosen_product != "All products":
+            products = products[products.product_id.astype(str).eq(chosen_product)]
+        if products.empty:
+            st.info("No matching product records.")
+        else:
+            top = products[products.revenue.gt(0)].head(10).copy()
+            if not top.empty:
+                top["Product"] = top.product_id.astype(str).str[:12]
+                st.plotly_chart(px.scatter(top, x="item_rows", y="revenue", color="category", hover_data=["product_id"],
+                                            labels={"item_rows": "Delivered item rows", "revenue": "Gross sales (R$)"},
+                                            title="Top products: sales volume versus gross value"), use_container_width=True, key="bi_top_products")
+            st.dataframe(products.round(2), hide_index=True, use_container_width=True, height=360)
+            st.download_button("Download product results (CSV)", products.to_csv(index=False).encode("utf-8-sig"),
+                               "product_strategy.csv", "text/csv", key="bi_product_csv")
+        st.info("Business action: protect high-demand categories, investigate declining sales using comparable windows, and validate actual margins and stock levels before changing the assortment.")
+
+    with customer_tab:
+        st.subheader("Customer experience and repeat purchase")
+        a, b, c, d = st.columns(4)
+        a.metric("Average delivered-order review", f"{m['review']:.2f} / 5" if pd.notna(m["review"]) else "N/A")
+        b.metric("Positive reviewed orders (≥4)", bi_percent(m["positive_pct"]))
+        c.metric("Identified delivered customers", f"{m['customers']:,}")
+        d.metric("Returning from earlier periods", f"{m['returning']:,}")
+        st.caption(f"{m['reviewed']:,} delivered orders with valid reviews, of {m['delivered']:,} total. Scores are averaged per order; satisfaction is a proxy, not a complete survey.")
+        a, b = st.columns(2)
+        with a:
+            review_split = current_orders.loc[current_orders.delivered & current_orders.review_score.notna(), "review_score"]
+            review_counts = pd.DataFrame({"Rating band": ["Positive (≥4)", "Neutral (>2 and <4)", "Negative (≤2)"],
+                                          "Orders": [int(review_split.ge(4).sum()), int((review_split.gt(2) & review_split.lt(4)).sum()), int(review_split.le(2).sum())]})
+            if review_counts.Orders.sum() > 0:
+                st.plotly_chart(px.pie(review_counts, values="Orders", names="Rating band", hole=.45,
+                                       title="Delivered-order review bands"), use_container_width=True, key="bi_rating_bands")
+        with b:
+            frequency = pd.DataFrame({"Customer type": ["One delivered order", "2+ delivered orders"],
+                                      "Customers": [m["customers"] - m["repeat"], m["repeat"]]})
+            if m["customers"]:
+                st.plotly_chart(px.bar(frequency, x="Customer type", y="Customers", color="Customer type",
+                                       title="Within-period repeat purchasing"), use_container_width=True, key="bi_repeat_customers")
+        if p is not None:
+            st.dataframe(pd.DataFrame({
+                "Metric": ["Identified customers", "Repeat customers", "Repeat customer rate (%)", "Returning from earlier history", "Mean delivered-order review", "Positive review rate (%)"],
+                str(year): [m["customers"], m["repeat"], m["repeat_pct"], m["returning"], m["review"], m["positive_pct"]],
+                str(compare): [p["customers"], p["repeat"], p["repeat_pct"], p["returning"], p["review"], p["positive_pct"]]
+            }).round(2), hide_index=True, use_container_width=True)
+        st.subheader("Customers buying the same product again")
+        delivered_customers = current_orders.loc[current_orders.delivered, ["order_id", "customer_unique_id"]].dropna()
+        purchase = current_items[["order_id", "product_id", "category"]].dropna(subset=["product_id"]).merge(delivered_customers, on="order_id", validate="many_to_one")
+        repeat_pairs = purchase.groupby(["customer_unique_id", "product_id", "category"]).order_id.nunique().rename("distinct_orders").reset_index()
+        repeat_pairs = repeat_pairs[repeat_pairs.distinct_orders.ge(2)]
+        st.metric("Customers repeating the same product", f"{repeat_pairs.customer_unique_id.nunique():,}")
+        st.caption("Same customer_unique_id and product_id in at least two different delivered orders during this period; multiple units in a single order do not count as a repeat. Returning customers use earlier delivered history available in MySQL, not lifetime history.")
+        if repeat_pairs.empty:
+            st.info("No repeated customer/product pairs in this period.")
+        else:
+            repeats = repeat_pairs.groupby(["product_id", "category"]).agg(repeat_customers=("customer_unique_id", "nunique")).reset_index().sort_values("repeat_customers", ascending=False)
+            st.plotly_chart(px.bar(repeats.head(10).assign(Product=lambda x: x.product_id.astype(str).str[:12]),
+                                  x="Product", y="repeat_customers", color="category", hover_data=["product_id"],
+                                  title="Top products by repeat customers"), use_container_width=True, key="bi_same_product")
+            st.dataframe(repeats, hide_index=True, use_container_width=True, height=300)
+        st.info("Repeat purchasing can indicate loyalty, but does not prove satisfaction. Use ratings, delivery experience and repeat behavior together when recommending retention actions or reviewing service quality.")
+
+
+if page == "💡 Business Insights & Recommendations":
+    render_business_insights()
